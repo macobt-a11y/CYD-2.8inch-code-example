@@ -1,0 +1,170 @@
+#include <SPI.h>
+#include <TFT_eSPI.h>
+#include <XPT2046_Touchscreen.h>
+
+// --- PINS ---
+#define XPT2046_IRQ 36
+#define XPT2046_MOSI 32
+#define XPT2046_MISO 39
+#define XPT2046_CLK 25
+#define XPT2046_CS 33
+#define SPEAKER_PIN 26
+
+TFT_eSPI tft = TFT_eSPI();
+SPIClass touchSPI = SPIClass(VSPI);
+XPT2046_Touchscreen ts(XPT2046_CS, XPT2046_IRQ);
+
+// --- PIANO DATA ---
+float whiteNotes[] = {261.63, 293.66, 329.63, 349.23, 392.00, 440.00, 493.88, 523.25}; 
+// Black notes mapped to their visual slots: [0]=C#, [1]=D#, [2]=NONE, [3]=F#, [4]=G#, [5]=A#
+float blackNotes[] = {277.18, 311.13, 0.0, 369.99, 415.30, 466.16}; 
+
+int lastKey = -1;
+bool lastIsBlack = false;
+int currentVol = 64; 
+
+// --- SONG DATA ---
+int s1[] = {262,200, 262,200, 294,400, 262,400, 349,400, 330,600};
+int s2[] = {330,200, 330,200, 330,400, 330,200, 330,200, 330,400, 330,200, 392,200, 262,200, 294,200, 330,400};
+int s3[] = {440,300, 440,300, 440,300, 349,200, 523,100, 440,300, 349,200, 523,100, 440,500};
+int s4[] = {262,300, 349,300, 349,200, 392,200, 349,200, 330,200, 294,300, 294,300};
+int s5[] = {262,200, 262,200, 392,200, 392,200, 440,200, 440,200, 392,400};
+
+void setup() {
+  pinMode(21, OUTPUT); digitalWrite(21, HIGH);
+  ledcAttach(SPEAKER_PIN, 2000, 8);
+  ledcWrite(SPEAKER_PIN, 0);
+
+  tft.init();
+  tft.setRotation(1);
+  drawStaticUI();
+
+  touchSPI.begin(XPT2046_CLK, XPT2046_MISO, XPT2046_MOSI, XPT2046_CS);
+  ts.begin(touchSPI);
+  ts.setRotation(1);
+}
+
+void drawStaticUI() {
+  tft.fillScreen(TFT_BLACK);
+  uint16_t colors[] = {TFT_RED, TFT_GREEN, TFT_BLUE, TFT_MAGENTA, TFT_ORANGE};
+  const char* labels[] = {"BDAY", "JINL", "WARS", "XMAS", "TWNK"};
+  for(int i=0; i<5; i++) {
+    tft.fillRoundRect(5 + (i*63), 5, 58, 30, 8, colors[i]);
+    tft.setTextColor(TFT_WHITE);
+    tft.drawCentreString(labels[i], 34 + (i*63), 13, 1);
+  }
+  tft.drawRect(5, 42, 310, 12, TFT_DARKGREY);
+  updateVolumeUI();
+
+  for (int i = 0; i < 8; i++) {
+    tft.fillRect(i * 40, 60, 38, 178, TFT_WHITE);
+  }
+  for (int i = 0; i < 7; i++) {
+    if (i == 2) continue; 
+    tft.fillRect((i * 40) + 26, 60, 26, 110, TFT_BLACK);
+  }
+}
+
+void updateVolumeUI() {
+  int barWidth = map(currentVol, 0, 128, 0, 306);
+  tft.fillRect(7, 44, 306, 8, TFT_BLACK);
+  tft.fillRect(7, 44, barWidth, 8, TFT_GOLD);
+}
+
+void resetKeyVisual(int key, bool isBlack) {
+  if (key == -1) return;
+  if (isBlack) {
+    tft.fillRect((key * 40) + 26, 60, 26, 110, TFT_BLACK);
+  } else {
+    tft.fillRect(key * 40, 60, 38, 178, TFT_WHITE);
+    // Redraw overlapping black key pieces
+    for (int i = 0; i < 7; i++) {
+      if (i == 2) continue;
+      tft.fillRect((i * 40) + 26, 60, 26, 110, TFT_BLACK);
+    }
+  }
+}
+
+void playSong(int song[], int pairs) {
+  for (int i = 0; i < pairs * 2; i += 2) {
+    ledcWriteTone(SPEAKER_PIN, song[i]);
+    ledcWrite(SPEAKER_PIN, currentVol);
+    delay(song[i+1]);
+    ledcWrite(SPEAKER_PIN, 0);
+    delay(40);
+  }
+}
+
+void loop() {
+  if (ts.touched()) {
+    TS_Point p = ts.getPoint();
+    int x = map(p.x, 200, 3700, 0, 320);
+    int y = map(p.y, 240, 3800, 0, 240);
+
+    if (y > 5 && y < 35) {
+      int btn = x / 63;
+      if (btn == 0) playSong(s1, 6);
+      else if (btn == 1) playSong(s2, 11);
+      else if (btn == 2) playSong(s3, 9);
+      else if (btn == 3) playSong(s4, 8);
+      else if (btn == 4) playSong(s5, 7);
+      return;
+    }
+
+    if (y > 40 && y < 55) {
+      currentVol = map(x, 5, 315, 0, 128);
+      updateVolumeUI();
+      return;
+    }
+
+    int hitKey = -1;
+    bool hitBlack = false;
+
+    // --- REFINED BLACK KEY DETECTION ---
+    if (y > 60 && y < 170) { 
+      for (int i = 0; i < 7; i++) {
+        if (i == 2) continue; // Gap between E and F
+        int bx = (i * 40) + 26;
+        if (x >= bx && x <= bx + 26) {
+          hitKey = i; 
+          hitBlack = true;
+          break;
+        }
+      }
+    }
+    
+    // --- WHITE KEY DETECTION ---
+    if (!hitBlack && y > 60) {
+      hitKey = x / 40;
+      if (hitKey > 7) hitKey = 7;
+    }
+
+    if (hitKey != lastKey || hitBlack != lastIsBlack) {
+      resetKeyVisual(lastKey, lastIsBlack);
+      
+      float freq = 0;
+      if (hitBlack) {
+        freq = blackNotes[hitKey];
+      } else {
+        freq = whiteNotes[hitKey];
+      }
+
+      if (freq > 0) {
+        ledcWriteTone(SPEAKER_PIN, freq);
+        ledcWrite(SPEAKER_PIN, currentVol);
+        if (hitBlack) {
+           tft.fillRect((hitKey * 40) + 26, 60, 26, 110, TFT_RED);
+        } else {
+           tft.fillRect(hitKey * 40, 180, 38, 58, TFT_CYAN);
+        }
+      }
+      lastKey = hitKey;
+      lastIsBlack = hitBlack;
+    }
+  } else if (lastKey != -1) {
+    ledcWrite(SPEAKER_PIN, 0);
+    resetKeyVisual(lastKey, lastIsBlack);
+    lastKey = -1;
+    lastIsBlack = false;
+  }
+}

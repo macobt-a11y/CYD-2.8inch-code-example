@@ -1,0 +1,258 @@
+#include <SPI.h>
+#include <TFT_eSPI.h>
+#include <XPT2046_Touchscreen.h>
+#include <Preferences.h>
+
+// --- PINS ---
+#define XPT2046_IRQ  36
+#define XPT2046_MOSI 32
+#define XPT2046_MISO 39
+#define XPT2046_CLK  25
+#define XPT2046_CS   33
+#define SPEAKER_PIN  26
+
+// --- SETTINGS ---
+#define GRID_W 10
+#define GRID_H 20
+#define BLOCK_SIZE 12
+#define OFFSET_X 10
+#define OFFSET_Y 20
+
+TFT_eSPI tft = TFT_eSPI();
+SPIClass touchSPI = SPIClass(VSPI);
+XPT2046_Touchscreen ts(XPT2046_CS, XPT2046_IRQ);
+Preferences prefs;
+
+// Game State
+int grid[GRID_W][GRID_H] = {0};
+int score = 0, highScore = 0, level = 1;
+int curX, curY, curType, curRot, nextType;
+unsigned long lastDrop = 0;
+int dropInterval = 600;
+bool gameStarted = false;
+bool isPaused = false;
+
+// Volume (0=Low, 1=Med, 2=High)
+int volLevel = 1;
+int volValues[] = {1, 15, 128}; 
+
+// The Shapes Array
+const byte shapes[7][4][4][4] = {
+  { {{0,0,0,0},{1,1,1,1},{0,0,0,0},{0,0,0,0}}, {{0,0,1,0},{0,0,1,0},{0,0,1,0},{0,0,1,0}}, {{0,0,0,0},{1,1,1,1},{0,0,0,0},{0,0,0,0}}, {{0,1,0,0},{0,1,0,0},{0,1,0,0},{0,1,0,0}} }, // I
+  { {{1,0,0,0},{1,1,1,0},{0,0,0,0},{0,0,0,0}}, {{0,1,1,0},{0,1,0,0},{0,1,0,0},{0,0,0,0}}, {{1,1,1,0},{0,0,1,0},{0,0,0,0},{0,0,0,0}}, {{0,1,0,0},{0,1,0,0},{1,1,0,0},{0,0,0,0}} }, // J
+  { {{0,0,1,0},{1,1,1,0},{0,0,0,0},{0,0,0,0}}, {{0,1,0,0},{0,1,0,0},{0,1,1,0},{0,0,0,0}}, {{1,1,1,0},{1,0,0,0},{0,0,0,0},{0,0,0,0}}, {{1,1,0,0},{0,1,0,0},{0,1,0,0},{0,0,0,0}} }, // L
+  { {{0,1,1,0},{0,1,1,0},{0,0,0,0},{0,0,0,0}}, {{0,1,1,0},{0,1,1,0},{0,0,0,0},{0,0,0,0}}, {{0,1,1,0},{0,1,1,0},{0,0,0,0},{0,0,0,0}}, {{0,1,1,0},{0,1,1,0},{0,0,0,0},{0,0,0,0}} }, // O
+  { {{0,1,1,0},{1,1,0,0},{0,0,0,0},{0,0,0,0}}, {{0,1,0,0},{0,1,1,0},{0,0,1,0},{0,0,0,0}}, {{0,1,1,0},{1,1,0,0},{0,0,0,0},{0,0,0,0}}, {{0,1,0,0},{0,1,1,0},{0,0,1,0},{0,0,0,0}} }, // S
+  { {{0,1,0,0},{1,1,1,0},{0,0,0,0},{0,0,0,0}}, {{0,1,0,0},{0,1,1,0},{0,1,0,0},{0,0,0,0}}, {{1,1,1,0},{0,1,0,0},{0,0,0,0},{0,0,0,0}}, {{0,1,0,0},{1,1,0,0},{0,1,0,0},{0,0,0,0}} }, // T
+  { {{1,1,0,0},{0,1,1,0},{0,0,0,0},{0,0,0,0}}, {{0,0,1,0},{0,1,1,0},{0,1,0,0},{0,0,0,0}}, {{1,1,0,0},{0,1,1,0},{0,0,0,0},{0,0,0,0}}, {{0,0,1,0},{0,1,1,0},{0,1,0,0},{0,0,0,0}} }  // Z
+};
+
+uint16_t colors[] = {TFT_BLACK, TFT_CYAN, TFT_BLUE, TFT_ORANGE, TFT_YELLOW, TFT_GREEN, TFT_MAGENTA, TFT_RED};
+
+void playTone(int freq, int duration) {
+  if (isPaused) return;
+  ledcWriteTone(SPEAKER_PIN, freq);
+  ledcWrite(SPEAKER_PIN, volValues[volLevel]);
+  delay(duration);
+  ledcWrite(SPEAKER_PIN, 0);
+}
+
+void setup() {
+  pinMode(21, OUTPUT); digitalWrite(21, HIGH);
+  ledcAttach(SPEAKER_PIN, 2000, 8); 
+
+  tft.init(); tft.setRotation(0); tft.fillScreen(TFT_BLACK);
+  touchSPI.begin(XPT2046_CLK, XPT2046_MISO, XPT2046_MOSI, XPT2046_CS);
+  ts.begin(touchSPI); ts.setRotation(0);
+  
+  prefs.begin("tetris", false);
+  highScore = prefs.getInt("hscore", 0);
+  nextType = random(7);
+  showStartScreen();
+}
+
+void showStartScreen() {
+  tft.fillScreen(TFT_BLACK);
+  tft.setTextColor(TFT_MAGENTA); tft.drawCentreString("NEON TETRIS", 122, 102, 4);
+  tft.setTextColor(TFT_CYAN);    tft.drawCentreString("NEON TETRIS", 120, 100, 4);
+  tft.setTextColor(TFT_WHITE);   tft.drawCentreString("Touch to Start", 120, 160, 2);
+  tft.setTextColor(TFT_YELLOW);  tft.setCursor(65, 200); tft.print("High Score: "); tft.print(highScore);
+  
+  while(!ts.touched()) delay(10);
+  delay(300);
+  tft.fillScreen(TFT_BLACK);
+  drawUI();
+  newPiece();
+  gameStarted = true;
+}
+
+void drawUI() {
+  tft.drawRect(OFFSET_X-1, OFFSET_Y-1, (GRID_W * BLOCK_SIZE)+2, (GRID_H * BLOCK_SIZE)+2, 0x07FF);
+  
+  // FIXED NEON TEXT
+  String t = "TETRIS";
+  for(int i=0; i<t.length(); i++) {
+    tft.setTextColor(TFT_MAGENTA);
+    tft.drawChar(t[i], 217, 82 + (i*22), 4); // Glow
+    tft.setTextColor(TFT_CYAN);
+    tft.drawChar(t[i], 215, 80 + (i*22), 4); // Main
+  }
+
+  tft.setTextColor(TFT_WHITE); 
+  tft.drawCentreString("VOLUME", 175, 205, 1);
+  updateScore();
+  drawVolumeButtons();
+  drawNextPiece();
+  
+  tft.fillRoundRect(5, 270, 50, 45, 5, 0x3186);   tft.drawCentreString("L", 30, 285, 2);
+  tft.fillRoundRect(65, 270, 50, 45, 5, 0x3186);  tft.drawCentreString("R", 90, 285, 2);
+  tft.fillRoundRect(125, 270, 50, 45, 5, 0x001F); tft.drawCentreString("ROT", 150, 285, 2);
+  tft.fillRoundRect(185, 270, 50, 45, 5, 0xF800); tft.drawCentreString("DN", 210, 285, 2);
+  
+  tft.fillRoundRect(140, 155, 60, 30, 5, 0xFDA0); 
+  tft.setTextColor(TFT_BLACK); tft.drawCentreString("PAUSE", 170, 162, 2);
+}
+
+void drawVolumeButtons() {
+  String labels[] = {"S", "M", "L"};
+  for(int i=0; i<3; i++) {
+    uint16_t btnCol = (volLevel == i) ? 0x07E0 : 0x3186; 
+    tft.fillRoundRect(140 + (i*26), 220, 22, 22, 3, btnCol);
+    tft.setTextColor(TFT_WHITE); tft.drawCentreString(labels[i], 151 + (i*26), 223, 1);
+  }
+}
+
+void drawNextPiece() {
+  tft.fillRect(145, 95, 50, 50, TFT_BLACK); 
+  tft.drawRect(145, 95, 50, 50, 0x7BEF);
+  tft.setTextColor(0x7BEF); tft.drawCentreString("NEXT", 170, 80, 1);
+  for(int i=0; i<4; i++) {
+    for(int j=0; j<4; j++) {
+      if(shapes[nextType][0][i][j]) {
+        tft.fillRect(152 + (j*10), 105 + (i*10), 9, 9, colors[nextType + 1]);
+      }
+    }
+  }
+}
+
+void updateScore() {
+  tft.fillRect(135, 10, 80, 60, TFT_BLACK);
+  tft.setTextColor(TFT_WHITE);
+  tft.setCursor(140, 20); tft.print("SCORE:");
+  tft.setCursor(140, 30); tft.setTextColor(0xFFE0); tft.print(score);
+  tft.setCursor(140, 45); tft.setTextColor(TFT_WHITE); tft.print("HI:");
+  tft.setCursor(140, 55); tft.setTextColor(0x07FF); tft.print(highScore);
+}
+
+void drawBlock(int x, int y, int colorIdx) {
+  tft.fillRect(OFFSET_X + x*BLOCK_SIZE, OFFSET_Y + y*BLOCK_SIZE, BLOCK_SIZE-1, BLOCK_SIZE-1, colors[colorIdx]);
+}
+
+bool canPlace(int nx, int ny, int nr) {
+  for(int i=0; i<4; i++) {
+    for(int j=0; j<4; j++) {
+      if(shapes[curType][nr][i][j]) {
+        int tx = nx + j; int ty = ny + i;
+        if(tx < 0 || tx >= GRID_W || ty >= GRID_H) return false;
+        if(ty >= 0 && grid[tx][ty] != 0) return false;
+      }
+    }
+  }
+  return true;
+}
+
+void drawPiece(bool erase) {
+  for(int i=0; i<4; i++) {
+    for(int j=0; j<4; j++) {
+      if(shapes[curType][curRot][i][j]) drawBlock(curX + j, curY + i, erase ? 0 : curType + 1);
+    }
+  }
+}
+
+void newPiece() {
+  curX = 3; curY = 0; curRot = 0;
+  curType = nextType;   
+  nextType = random(7); 
+  drawNextPiece();      
+  
+  if(!canPlace(curX, curY, curRot)) {
+    gameStarted = false;
+    tft.fillScreen(TFT_RED); tft.setTextColor(TFT_WHITE);
+    tft.drawCentreString("GAME OVER", 120, 120, 4);
+    playTone(150, 500); delay(1500);
+    score = 0; level = 1; dropInterval = 600; memset(grid, 0, sizeof(grid));
+    showStartScreen();
+  }
+  drawPiece(false);
+}
+
+void loop() {
+  if(!gameStarted) return;
+  if (ts.touched()) {
+    TS_Point p = ts.getPoint();
+    int x = map(p.x, 200, 3700, 0, 240);
+    int y = map(p.y, 240, 3800, 0, 320);
+    
+    if(x > 140 && x < 200 && y > 155 && y < 185) {
+      isPaused = !isPaused;
+      tft.fillRoundRect(140, 155, 60, 30, 5, isPaused ? TFT_GREEN : 0xFDA0);
+      tft.setTextColor(TFT_BLACK);
+      tft.drawCentreString(isPaused ? "PLAY" : "PAUSE", 170, 162, 2);
+      delay(300);
+    }
+
+    if(isPaused) return;
+
+    if(y > 210 && y < 250 && x > 130 && x < 220) {
+      if(x < 165) volLevel = 0; else if(x < 192) volLevel = 1; else volLevel = 2;
+      drawVolumeButtons(); playTone(440, 50); delay(200);
+    }
+    else if(y > 260) {
+      if(x < 60 && canPlace(curX-1, curY, curRot)) { drawPiece(true); curX--; drawPiece(false); playTone(300, 20); }
+      else if(x < 120 && canPlace(curX+1, curY, curRot)) { drawPiece(true); curX++; drawPiece(false); playTone(300, 20); }
+      else if(x < 180) { 
+        int nextR = (curRot + 1) % 4;
+        if(canPlace(curX, curY, nextR)) { drawPiece(true); curRot = nextR; drawPiece(false); playTone(500, 20); }
+      }
+      else if(x < 240 && canPlace(curX, curY+1, curRot)) { drawPiece(true); curY++; drawPiece(false); }
+      delay(120);
+    }
+  }
+
+  if (!isPaused && (millis() - lastDrop > dropInterval)) {
+    if(canPlace(curX, curY + 1, curRot)) { drawPiece(true); curY++; drawPiece(false); } 
+    else { lockAndCheck(); }
+    lastDrop = millis();
+  }
+}
+
+void lockAndCheck() {
+  for(int i=0; i<4; i++) {
+    for(int j=0; j<4; j++) {
+      if(shapes[curType][curRot][i][j]) {
+        if(curY+i >= 0) grid[curX+j][curY+i] = curType + 1;
+      }
+    }
+  }
+  int linesCleared = 0;
+  for(int i=0; i<GRID_H; i++) {
+    bool full = true;
+    for(int j=0; j<GRID_W; j++) if(grid[j][i] == 0) full = false;
+    if(full) {
+      linesCleared++;
+      for(int k=i; k>0; k--) for(int j=0; j<GRID_W; j++) grid[j][k] = grid[j][k-1];
+      for(int j=0; j<GRID_W; j++) grid[j][0] = 0;
+    }
+  }
+  if(linesCleared > 0) {
+    score += (linesCleared * 25);
+    playTone(800 + (linesCleared * 100), 150);
+    int newLevel = (score / 100) + 1;
+    if(newLevel > level) { level = newLevel; dropInterval = max(100, 600 - (level * 50)); playTone(1200, 300); }
+    tft.fillRect(OFFSET_X, OFFSET_Y, GRID_W*BLOCK_SIZE, GRID_H*BLOCK_SIZE, TFT_BLACK);
+    for(int yy=0; yy<GRID_H; yy++) for(int xx=0; xx<GRID_W; xx++) if(grid[xx][yy]) drawBlock(xx, yy, grid[xx][yy]);
+  }
+  if(score > highScore) { highScore = score; prefs.putInt("hscore", highScore); }
+  updateScore();
+  newPiece();
+}

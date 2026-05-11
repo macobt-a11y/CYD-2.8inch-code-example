@@ -1,0 +1,123 @@
+#include <SPI.h>
+#include <TFT_eSPI.h>
+#include <XPT2046_Touchscreen.h>
+
+#define XPT2046_IRQ  36
+#define XPT2046_MOSI 32
+#define XPT2046_MISO 39
+#define XPT2046_CLK  25
+#define XPT2046_CS   33
+
+SPIClass touchSPI = SPIClass(VSPI);
+XPT2046_Touchscreen ts(XPT2046_CS, XPT2046_IRQ);
+TFT_eSPI tft = TFT_eSPI();
+
+TFT_eSprite eyeL = TFT_eSprite(&tft);
+TFT_eSprite eyeR = TFT_eSprite(&tft);
+
+// --- Colors ---
+#define C_CYAN    0x07FF
+#define C_MAGENTA 0xF81F
+#define C_RED     0xF800
+#define C_GREEN   0x07E0
+#define C_YELLOW  0xFFE0
+#define C_WHITE   0xFFFF
+
+enum Emotion { NEUTRAL, ANGRY, HAPPY, SAD, SURPRISE, EVIL, BORED, NERVOUS, SLEEPY, GLITCH };
+Emotion state = NEUTRAL;
+unsigned long lastSwitch = 0;
+
+int lookX = 0; 
+int lookY = 0; 
+
+void setup() {
+  tft.init();
+  tft.setRotation(1); 
+  tft.fillScreen(TFT_BLACK);
+  pinMode(21, OUTPUT); digitalWrite(21, HIGH);
+
+  touchSPI.begin(XPT2046_CLK, XPT2046_MISO, XPT2046_MOSI, XPT2046_CS);
+  ts.begin(touchSPI);
+  ts.setRotation(1);
+
+  eyeL.createSprite(145, 180);
+  eyeR.createSprite(145, 180);
+}
+
+void drawEye(TFT_eSprite &e, uint16_t color, int w, int h, int lid) {
+  e.fillSprite(TFT_BLACK);
+  
+  int x = (145 - w) / 2;
+  int y = (180 - h) / 2;
+
+  // Neon Outer Layers
+  for(int b=0; b<3; b++) {
+    e.drawRoundRect(x+b, y+b, w-(b*2), h-(b*2), 20, color);
+  }
+  
+  // Pupil with Gaze Tracking
+  int px = x + (w/4) + lookX;
+  int py = y + (h/4) + lookY;
+  
+  // Keep pupil inside the frame
+  px = constrain(px, x + 6, x + w - (w/2) - 6);
+  py = constrain(py, y + 6, y + h - (h/2) - 6);
+
+  e.fillRect(px, py, w/2, h/2, color);
+  e.fillRect(px + (w/8), py + (h/8), w/6, w/6, C_WHITE);
+
+  // Eyelid Masking
+  if (lid > 0) {
+    e.fillRect(0, 0, 145, lid, TFT_BLACK);
+    e.fillRect(0, 180 - lid, 145, lid, TFT_BLACK);
+  }
+}
+
+void loop() {
+  bool touched = ts.touched();
+  
+  if (touched) {
+    TS_Point p = ts.getPoint();
+    int tx = map(p.x, 300, 3800, 0, 320);
+    int ty = map(p.y, 250, 3850, 0, 240);
+    
+    // Smooth Gaze Mapping
+    lookX = map(tx, 0, 320, -25, 25);
+    lookY = map(ty, 0, 240, -20, 20);
+
+    // Freeze the auto-cycle timer while touching
+    lastSwitch = millis();
+  } else {
+    // Return pupils slowly to center when not touched
+    if (lookX > 0) lookX--; else if (lookX < 0) lookX++;
+    if (lookY > 0) lookY--; else if (lookY < 0) lookY++;
+
+    // Auto-Cycle only happens if NOT touched
+    if (millis() - lastSwitch > 5000) {
+      state = (Emotion)((state + 1) % 10);
+      lastSwitch = millis();
+    }
+  }
+
+  int shakeX = 0, shakeY = 0;
+  // Smooth lid "breathing" for sleepy/happy states
+  int breathLid = sin(millis() / 400.0) * 10;
+
+  switch (state) {
+    case NEUTRAL:  drawEye(eyeL, C_CYAN, 130, 160, 20); drawEye(eyeR, C_CYAN, 130, 160, 20); break;
+    case ANGRY:    shakeX = random(-3,3); drawEye(eyeL, C_RED, 140, 170, 75); drawEye(eyeR, C_RED, 140, 170, 75); break;
+    case HAPPY:    drawEye(eyeL, C_GREEN, 140, 70, 10 + breathLid); drawEye(eyeR, C_GREEN, 140, 70, 10 + breathLid); break;
+    case SAD:      drawEye(eyeL, 0x181F, 125, 155, 45); drawEye(eyeR, 0x181F, 125, 155, 45); break;
+    case SURPRISE: shakeX = random(-6,6); drawEye(eyeL, C_YELLOW, 115, 175, 0); drawEye(eyeR, C_YELLOW, 115, 175, 0); break;
+    case EVIL:     drawEye(eyeL, C_MAGENTA, 140, 145, 65); drawEye(eyeR, C_MAGENTA, 140, 145, 65); break;
+    case BORED:    drawEye(eyeL, 0x7BEF, 130, 45, 15); drawEye(eyeR, 0x7BEF, 130, 45, 15); break;
+    case NERVOUS:  shakeX = random(-4,4); drawEye(eyeL, C_YELLOW, 110, 110, 20); drawEye(eyeR, C_YELLOW, 110, 110, 20); break;
+    case SLEEPY:   drawEye(eyeL, 0x2104, 140, 30, 25 + breathLid); drawEye(eyeR, 0x2104, 140, 30, 25 + breathLid); break;
+    case GLITCH:   uint16_t c = (millis()%4==0)?C_WHITE:C_RED; drawEye(eyeL, c, random(100,140), 160, 0); drawEye(eyeR, c, random(100,140), 160, 0); break;
+  }
+
+  eyeL.pushSprite(10 + shakeX, 30 + shakeY);
+  eyeR.pushSprite(165 + shakeX, 30 + shakeY);
+  
+  delay(10); 
+}

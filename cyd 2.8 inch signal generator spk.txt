@@ -1,0 +1,155 @@
+#include <SPI.h>
+#include <TFT_eSPI.h>
+#include <XPT2046_Touchscreen.h>
+
+// --- PINS ---
+#define SPK_PIN      26
+#define XPT2046_CS   33
+#define XPT2046_IRQ  36
+#define XPT2046_MOSI 32
+#define XPT2046_MISO 39
+#define XPT2046_CLK  25
+
+#define LEDC_CHAN    0
+#define LEDC_RES     8
+
+TFT_eSPI tft = TFT_eSPI();
+SPIClass touchSPI = SPIClass(VSPI);
+XPT2046_Touchscreen ts(XPT2046_CS, XPT2046_IRQ);
+
+enum WaveType { SINE, TRIANGLE, SQUARE, SIREN, OFF };
+WaveType currentWave = OFF;
+int frequency = 440;
+int volume = 250; // Max starting volume
+
+// Siren timing variables (non-blocking)
+unsigned long lastSirenUpdate = 0;
+int sirenFreq = 500;
+int sirenStep = 20;
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(21, OUTPUT);
+  digitalWrite(21, HIGH);
+  
+  // Force pin 26 into a clean state
+  pinMode(SPK_PIN, OUTPUT);
+  digitalWrite(SPK_PIN, LOW);
+
+  // Initialize LEDC Hardware
+  ledcSetup(LEDC_CHAN, frequency, LEDC_RES);
+  ledcAttachPin(SPK_PIN, LEDC_CHAN);
+  ledcWrite(LEDC_CHAN, 0); 
+
+  tft.init();
+  tft.setRotation(0);
+  tft.fillScreen(TFT_BLACK);
+
+  touchSPI.begin(XPT2046_CLK, XPT2046_MISO, XPT2046_MOSI, XPT2046_CS);
+  ts.begin(touchSPI);
+  ts.setRotation(0);
+
+  drawStaticUI();
+}
+
+// --- NEW NON-BLOCKING AUDIO LOGIC ---
+void updateAudioHardware() {
+  if (currentWave == OFF) {
+    ledcWrite(LEDC_CHAN, 0); 
+    return;
+  }
+
+  // Calculate maximum physical amplitude (50% duty cycle = 127/128)
+  // We use 127 because it provides the largest "swing" for the speaker
+  int duty = map(volume, 0, 255, 0, 127);
+
+  if (currentWave == SIREN) {
+    if (millis() - lastSirenUpdate > 10) {
+      lastSirenUpdate = millis();
+      sirenFreq += sirenStep;
+      if (sirenFreq > 2000 || sirenFreq < 500) sirenStep = -sirenStep;
+      ledcWriteTone(LEDC_CHAN, sirenFreq);
+      ledcWrite(LEDC_CHAN, duty);
+    }
+  } else {
+    // Latch the frequency and duty cycle
+    ledcWriteTone(LEDC_CHAN, frequency);
+    ledcWrite(LEDC_CHAN, duty);
+  }
+}
+
+void loop() {
+  if (ts.touched()) {
+    TS_Point p = ts.getPoint();
+    int x = map(p.x, 200, 3700, 0, 240);
+    int y = map(p.y, 240, 3800, 0, 320);
+
+    // Buttons
+    if (y > 30 && y < 175) {
+       WaveType oldWave = currentWave;
+       if (y < 80) { currentWave = (x < 120) ? SINE : TRIANGLE; }
+       else if (y < 130) { currentWave = (x < 120) ? SQUARE : SIREN; }
+       else if (x > 60 && x < 180) { currentWave = OFF; }
+       if (oldWave != currentWave) {
+         updateButtons();
+         // Force an immediate hardware update when mode changes
+         updateAudioHardware();
+       }
+    }
+
+    // Sliders
+    if (y > 200 && y < 245) {
+      frequency = map(constrain(x, 20, 220), 20, 220, 100, 3000);
+      updateSliders();
+      updateAudioHardware();
+    }
+    if (y > 270 && y < 315) {
+      volume = map(constrain(x, 20, 220), 20, 220, 0, 255);
+      updateSliders();
+      updateAudioHardware();
+    }
+  }
+
+  // This ensures SIREN keeps moving even when NOT touching screen
+  if (currentWave == SIREN) {
+    updateAudioHardware();
+  }
+}
+
+// --- UI RENDERERS (KEPT EXACTLY AS YOU LIKED THEM) ---
+void drawBtn(int x, int y, int w, int h, uint16_t col, String txt, bool active) {
+  tft.fillRoundRect(x, y, w, h, 8, active ? TFT_WHITE : col);
+  tft.setTextColor(active ? TFT_BLACK : TFT_WHITE);
+  tft.drawCentreString(txt, x + (w/2), y + (h/2) - 8, 2);
+}
+
+void drawStaticUI() {
+  tft.fillScreen(TFT_BLACK);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.drawCentreString("SIGNAL GENERATOR", 120, 5, 2);
+  updateButtons();
+  tft.setTextColor(TFT_LIGHTGREY);
+  tft.drawString("FREQUENCY", 20, 185, 2);
+  tft.drawString("VOLUME", 20, 255, 2);
+  updateSliders();
+}
+
+void updateButtons() {
+  drawBtn(5, 35, 112, 45, 0x780F, "SINE", currentWave == SINE);
+  drawBtn(123, 35, 112, 45, 0xFD20, "TRIANGLE", currentWave == TRIANGLE);
+  drawBtn(5, 85, 112, 45, TFT_RED, "SQUARE", currentWave == SQUARE);
+  drawBtn(123, 85, 112, 45, TFT_BLUE, "SIREN", currentWave == SIREN);
+  drawBtn(60, 135, 120, 40, TFT_DARKGREY, "STOP", currentWave == OFF);
+}
+
+void updateSliders() {
+  int freqBar = map(frequency, 100, 3000, 0, 200);
+  tft.fillRect(20, 205, freqBar, 25, TFT_GREEN);
+  tft.fillRect(20 + freqBar, 205, 200 - freqBar, 25, 0x2104);
+  int volBar = map(volume, 0, 255, 0, 200);
+  tft.fillRect(20, 275, volBar, 25, TFT_YELLOW);
+  tft.fillRect(20 + volBar, 275, 200 - volBar, 25, 0x2104);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.setTextPadding(140);
+  tft.drawCentreString(String(frequency) + " Hz", 120, 235, 2);
+}
